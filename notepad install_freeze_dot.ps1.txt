@@ -1,0 +1,214 @@
+# ============================================
+# TClient - Custom Freeze Dot Installer
+# PowerShell версия
+# ============================================
+
+$ErrorActionPreference = "Stop"
+
+function Write-Color($Text, $Color = "White") {
+    Write-Host $Text -ForegroundColor $Color
+}
+
+Write-Color "=== TClient Custom Freeze Dot Installer ===" "Cyan"
+Write-Host ""
+
+# Проверяем, что мы в корне репозитория
+if (-not (Test-Path "CMakeLists.txt") -or -not (Test-Path "src\game\client\components\tclient")) {
+    Write-Color "Ошибка: Запусти скрипт из корня репозитория TClient!" "Red"
+    exit 1
+}
+
+$MenusFile     = "src\game\client\components\tclient\menus_tclient.cpp"
+$IndicatorFile = "src\game\client\components\tclient\player_indicator.cpp"
+$ConfigFile    = "src\engine\shared\config_variables.h"
+
+Write-Color "[1/5] Проверяю наличие нужных файлов..." "Yellow"
+
+foreach ($file in @($MenusFile, $IndicatorFile, $ConfigFile)) {
+    if (-not (Test-Path $file)) {
+        Write-Color "Файл не найден: $file" "Red"
+        exit 1
+    }
+}
+Write-Color "Все файлы на месте." "Green"
+Write-Host ""
+
+# ======================
+# 1. Модификация menus_tclient.cpp
+# ======================
+Write-Color "[2/5] Добавляю вкладку Custom в menus_tclient.cpp..." "Yellow"
+
+# Создаём бэкап
+Copy-Item $MenusFile "$MenusFile.bak" -Force
+
+$content = Get-Content $MenusFile -Raw -Encoding UTF8
+
+# 1. Добавляем TCLIENT_TAB_CUSTOM в enum
+if ($content -notmatch "TCLIENT_TAB_CUSTOM") {
+    $content = $content -replace "TCLIENT_TAB_INFO,", "TCLIENT_TAB_INFO,`r`n`tTCLIENT_TAB_CUSTOM,"
+    Write-Host "  + Добавлен TCLIENT_TAB_CUSTOM в enum"
+} else {
+    Write-Host "  · TCLIENT_TAB_CUSTOM уже существует"
+}
+
+# 2. Добавляем "Custom" в массив названий
+if ($content -notmatch 'TCLocalize\("Custom"\)') {
+    $content = $content -replace 'TCLocalize\("Info"\)', 'TCLocalize("Info"),`r`n`t`tTCLocalize("Custom")'
+    Write-Host "  + Добавлено название вкладки Custom"
+} else {
+    Write-Host "  · Название вкладки Custom уже есть"
+}
+
+# 3. Добавляем вызов RenderSettingsTClientCustom
+if ($content -notmatch "RenderSettingsTClientCustom") {
+    $content = $content -replace '(if\(s_CurCustomTab == TCLIENT_TAB_INFO\)\s*RenderSettingsTClientInfo\(MainView\);)', "`$1`r`n`tif(s_CurCustomTab == TCLIENT_TAB_CUSTOM)`r`n`t`tRenderSettingsTClientCustom(MainView);"
+    Write-Host "  + Добавлен вызов RenderSettingsTClientCustom"
+} else {
+    Write-Host "  · Вызов RenderSettingsTClientCustom уже есть"
+}
+
+# 4. Добавляем саму функцию в конец файла
+if ($content -notmatch "void CMenus::RenderSettingsTClientCustom") {
+    $functionCode = @"
+
+void CMenus::RenderSettingsTClientCustom(CUIRect MainView)
+{
+	CUIRect Button;
+
+	MainView.HSplitTop(20.0f, &Button, &MainView);
+	if(DoButton_CheckBox(&g_Config.m_TcFreezeDot, "Freeze Dot (точка возле тии)", g_Config.m_TcFreezeDot, &Button))
+		g_Config.m_TcFreezeDot ^= 1;
+
+	MainView.HSplitTop(5.0f, nullptr, &MainView);
+}
+"@
+    $content += $functionCode
+    Write-Host "  + Добавлена функция RenderSettingsTClientCustom"
+} else {
+    Write-Host "  · Функция RenderSettingsTClientCustom уже существует"
+}
+
+# Сохраняем
+Set-Content -Path $MenusFile -Value $content -Encoding UTF8 -NoNewline
+Write-Color "menus_tclient.cpp обновлён." "Green"
+Write-Host ""
+
+# ======================
+# 2. Модификация config_variables.h
+# ======================
+Write-Color "[3/5] Добавляю конфиг tc_freeze_dot..." "Yellow"
+
+Copy-Item $ConfigFile "$ConfigFile.bak" -Force
+
+$configContent = Get-Content $ConfigFile -Raw -Encoding UTF8
+
+if ($configContent -notmatch "TcFreezeDot") {
+    $configLine = 'MACRO_CONFIG_INT(TcFreezeDot, tc_freeze_dot, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show freeze status dot near your tee (green = free, red = frozen)")'
+    $configContent = $configContent.TrimEnd() + "`r`n" + $configLine + "`r`n"
+    Set-Content -Path $ConfigFile -Value $configContent -Encoding UTF8 -NoNewline
+    Write-Host "  + Добавлен TcFreezeDot"
+} else {
+    Write-Host "  · TcFreezeDot уже существует"
+}
+
+Write-Color "config_variables.h обновлён." "Green"
+Write-Host ""
+
+# ======================
+# 3. Модификация player_indicator.cpp
+# ======================
+Write-Color "[4/5] Добавляю отрисовку точки в player_indicator.cpp..." "Yellow"
+
+Copy-Item $IndicatorFile "$IndicatorFile.bak" -Force
+
+$indicatorContent = Get-Content $IndicatorFile -Raw -Encoding UTF8
+
+if ($indicatorContent -notmatch "Freeze Dot \(Custom\)") {
+
+    $freezeDotCode = @'
+
+	// === Freeze Dot (Custom) ===
+	if(g_Config.m_TcFreezeDot)
+	{
+		const int LocalId = GameClient()->m_Snap.m_LocalClientId;
+		if(LocalId >= 0 && GameClient()->m_Snap.m_aCharacters[LocalId].m_Active)
+		{
+			const auto &Client = GameClient()->m_aClients[LocalId];
+			const bool Frozen = Client.m_FreezeEnd > 0 || Client.m_DeepFrozen;
+
+			vec2 Pos = Client.m_RenderPos;
+			Pos.y -= 32.0f; // чуть выше головы
+
+			Graphics()->TextureClear();
+			Graphics()->QuadsBegin();
+			
+			if(Frozen)
+				Graphics()->SetColor(1.0f, 0.2f, 0.2f, 0.9f); // красный
+			else
+				Graphics()->SetColor(0.2f, 1.0f, 0.3f, 0.9f); // зелёный
+
+			Graphics()->DrawCircle(Pos.x, Pos.y, 6.0f, 16);
+			Graphics()->QuadsEnd();
+		}
+	}
+	// === конец Freeze Dot ===
+'@
+
+    # Вставляем после открытия функции OnRender
+    if ($indicatorContent -match "void CPlayerIndicator::OnRender\(\)\s*\{") {
+        $indicatorContent = $indicatorContent -replace "(void CPlayerIndicator::OnRender\(\)\s*\{)", "`$1$freezeDotCode"
+        Write-Host "  + Код Freeze Dot добавлен"
+    } else {
+        Write-Color "  ! Не удалось найти функцию OnRender. Добавь код вручную." "Yellow"
+    }
+
+    Set-Content -Path $IndicatorFile -Value $indicatorContent -Encoding UTF8 -NoNewline
+} else {
+    Write-Host "  · Код Freeze Dot уже существует"
+}
+
+Write-Color "player_indicator.cpp обновлён." "Green"
+Write-Host ""
+
+# ======================
+# 4. Проверка изменений
+# ======================
+Write-Color "[5/5] Проверяю изменения..." "Yellow"
+
+$Errors = 0
+
+function Test-Contains($File, $Pattern, $Name) {
+    $text = Get-Content $File -Raw -Encoding UTF8
+    if ($text -match $Pattern) {
+        Write-Color "✓ $Name" "Green"
+    } else {
+        Write-Color "✗ $Name" "Red"
+        $script:Errors++
+    }
+}
+
+Test-Contains $MenusFile     "TCLIENT_TAB_CUSTOM"                  "TCLIENT_TAB_CUSTOM"
+Test-Contains $MenusFile     'TCLocalize\("Custom"\)'              "Название вкладки Custom"
+Test-Contains $MenusFile     "RenderSettingsTClientCustom"         "Функция RenderSettingsTClientCustom"
+Test-Contains $ConfigFile    "TcFreezeDot"                         "Конфиг TcFreezeDot"
+Test-Contains $IndicatorFile "Freeze Dot \(Custom\)"               "Код отрисовки точки"
+
+Write-Host ""
+
+if ($Errors -gt 0) {
+    Write-Color "Обнаружено ошибок: $Errors" "Red"
+    Write-Color "Бэкапы сохранены с расширением .bak" "Yellow"
+    exit 1
+}
+
+Write-Color "Все изменения успешно применены!" "Green"
+Write-Host ""
+Write-Color "Что делать дальше:" "Cyan"
+Write-Host "1. Запушь изменения в GitHub — Actions автоматически соберёт клиент"
+Write-Host "   git add ."
+Write-Host "   git commit -m `"Add Custom tab + Freeze Dot`""
+Write-Host "   git push"
+Write-Host ""
+Write-Host "2. После сборки зайди в настройки → вкладка Custom → включи Freeze Dot"
+Write-Host ""
+Write-Color "Готово!" "Green"
